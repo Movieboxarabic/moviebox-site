@@ -1,5 +1,5 @@
 /* MovieBox — offline shell */
-const CACHE = 'mb-shell-v1';
+const CACHE = 'mb-shell-v2';
 const SHELL = ['/', '/index.html', '/style.css', '/app.js', '/hls.min.js', '/favicon.svg'];
 
 self.addEventListener('install', e => {
@@ -17,7 +17,7 @@ self.addEventListener('fetch', e => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET') return;
   if (url.origin !== location.origin) return;
-  if (url.pathname.startsWith('/api')) return;
+  if (url.pathname.startsWith('/mb')) return;
   e.respondWith(
     caches.match(e.request).then(hit => hit || fetch(e.request).then(res => {
       const copy = res.clone();

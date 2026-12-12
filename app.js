@@ -3,7 +3,9 @@
    ============================================================ */
 
 const CFG = {
-  apis: ['/api/', '/api2/', '/api3/'],   // primary + fallbacks
+  // Original MovieBox (aoneroom) h5 API. Direct first (user's own IP — best
+  // chance for playback), Vercel rewrite proxy as fallback (CORS-proof).
+  bases: ['https://h5-api.aoneroom.com/wefeed-h5api-bff', '/mb'],
   pageSize: 30,
   heroCount: 5,
   railCount: 14
@@ -34,107 +36,153 @@ const S = {
   saved: store('mb_saved', []),
   recent: store('mb_recent', []),
   cache: new Map(),
-  heroTimer: null, heroIdx: 0
+  heroTimer: null, heroIdx: 0,
+  diag: [], jwt: store('mb_jwt', ''), homeData: null
 };
 
-/* ---------- data layer ---------- */
-async function api(params, allowFailover = true) {
-  const build = base => {
-    const u = new URL(base, location.origin);
-    Object.entries(params).forEach(([k, v]) => { if (v !== null && v !== undefined && v !== '') u.searchParams.set(k, v); });
-    return u;
-  };
-  try {
-    const r = await fetch(build(CFG.apis[S.line]), { headers: { Accept: 'application/json' } });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    return await r.json();
-  } catch (e) {
-    if (allowFailover) {
-      for (let i = S.line + 1; i < CFG.apis.length; i++) {
-        if (S.dead.has(i)) continue;
-        try {
-          const r2 = await fetch(build(CFG.apis[i]), { headers: { Accept: 'application/json' } });
-          if (!r2.ok) { S.dead.add(i); continue; }
-          S.line = i;
-          return await r2.json();
-        } catch (_) { S.dead.add(i); }
-      }
+/* ---------- data layer: original MovieBox (aoneroom) ---------- */
+function diag(ok, msg) {
+  S.diag.push((ok ? 'OK ' : 'ERR ') + msg);
+  if (S.diag.length > 30) S.diag.shift();
+}
+const diagText = () => S.diag.slice(-6).join(' | ');
+
+async function md5hex(str) {
+  function rl(n, c) { return (n << c) | (n >>> (32 - c)); }
+  function add(x, y) { const l = (x & 0xffff) + (y & 0xffff), h = (x >> 16) + (y >> 16) + (l >> 16); return (h << 16) | (l & 0xffff); }
+  const K = [], S_ = [7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21];
+  for (let i = 0; i < 64; i++) K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296);
+  const bytes = new TextEncoder().encode(str), origLen = bytes.length;
+  const withOne = [...bytes, 0x80];
+  while (withOne.length % 64 !== 56) withOne.push(0);
+  const bitLen = origLen * 8;
+  for (let i = 0; i < 8; i++) withOne.push(Math.floor(bitLen / Math.pow(2, 8 * i)) % 256);
+  let a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
+  for (let off = 0; off < withOne.length; off += 64) {
+    const M = [];
+    for (let i = 0; i < 16; i++) M[i] = withOne[off+i*4] | (withOne[off+i*4+1] << 8) | (withOne[off+i*4+2] << 16) | (withOne[off+i*4+3] << 24);
+    let A = a0, B = b0, C = c0, D = d0;
+    for (let i = 0; i < 64; i++) {
+      let F, g;
+      if (i < 16) { F = (B & C) | (~B & D); g = i; }
+      else if (i < 32) { F = (D & B) | (~D & C); g = (5*i + 1) % 16; }
+      else if (i < 48) { F = B ^ C ^ D; g = (3*i + 5) % 16; }
+      else { F = C ^ (B | ~D); g = (7*i) % 16; }
+      F = add(add(add(F, A), K[i]), M[g]); A = D; D = C; C = B; B = add(B, rl(F, S_[i]));
     }
-    throw e;
+    a0 = add(a0, A); b0 = add(b0, B); c0 = add(c0, C); d0 = add(d0, D);
   }
+  return [a0, b0, c0, d0].map(n => [0,8,16,24].map(sh => ((n >> sh) & 0xff).toString(16).padStart(2, '0')).join('')).join('');
+}
+async function clientToken() {
+  const e = String(Math.floor(Date.now() / 1000));
+  return e + ',' + (await md5hex(e.split('').reverse().join('')));
 }
 
-function norm(v) {
-  return {
-    id: String(v.vod_id),
-    name: stripHtml(v.vod_name || ''),
-    pic: v.vod_pic || v.vod_pic_slide || '',
-    remarks: stripHtml(v.vod_remarks || ''),
-    cat: stripHtml(v.type_name || ''),
-    year: String(v.vod_year || (v.vod_time || '').slice(0, 4) || ''),
-    area: stripHtml(v.vod_area || ''),
-    score: parseFloat(v.vod_score) || 0,
-    desc: stripHtml(v.vod_content || v.vod_blurb || ''),
-    actor: stripHtml(v.vod_actor || ''),
-    director: stripHtml(v.vod_director || ''),
-    play: v.vod_play_url || ''
+async function mbOnce(base, path, opts) {
+  const headers = {
+    'Accept': 'application/json', 'Content-Type': 'application/json',
+    'X-Request-Lang': 'ar',
+    'X-Client-Info': JSON.stringify({ timezone: 'Asia/Baghdad' })
   };
-}
-
-/* keep the catalogue clean: no recap/sports/preview filler, no missing artwork */
-const BLOCK_CAT = /解说|体育|预告|花絮|资讯/;
-const BLOCK_NAME = /电影解说|预告片|花絮|集锦|录像|回放|浙BA|NBA|足球联赛|篮球联赛/;
-const usable = it => !!it.pic && !BLOCK_CAT.test(it.cat) && !BLOCK_NAME.test(it.name);
-
-async function fetchList(opts = {}) {
-  const d = await api({
-    ac: 'detail',
-    pg: opts.pg || 1,
-    pagesize: opts.pagesize || CFG.pageSize,
-    t: opts.t || null,
-    wd: opts.wd || null
+  if (S.jwt) headers['Authorization'] = 'Bearer ' + S.jwt;
+  else headers['X-Client-Token'] = await clientToken();
+  const r = await fetch(base + path, {
+    method: opts.method || 'GET', headers,
+    body: opts.body ? JSON.stringify(opts.body) : undefined
   });
+  const txt = await r.text();
+  const xu = r.headers.get('x-user');
+  if (xu) {
+    try {
+      const u = JSON.parse(xu);
+      if (u.token) { S.jwt = u.token; save('mb_jwt', S.jwt); diag(true, 'guest token captured'); }
+    } catch (e) {}
+  }
+  let data = null;
+  try { data = JSON.parse(txt); } catch (e) {}
+  const ok = r.ok && data && data.code === 0;
+  diag(ok, path.split('?')[0] + ' via ' + (base.startsWith('http') ? 'direct' : 'proxy') +
+    ' -> ' + r.status + ' code=' + (data ? data.code : '?') +
+    (ok ? '' : ' ' + txt.slice(0, 140)));
+  if (!ok) throw new Error((data && data.message) || ('HTTP ' + r.status));
+  return data.data;
+}
+
+async function mb(path, opts = {}) {
+  let lastErr = null;
+  for (let i = 0; i < CFG.bases.length; i++) {
+    const idx = (S.line + i) % CFG.bases.length;
+    if (S.dead.has(idx) && i < CFG.bases.length - 1) continue;
+    try {
+      const d = await mbOnce(CFG.bases[idx], path, opts);
+      S.line = idx;
+      return d;
+    } catch (e) {
+      lastErr = e;
+      if (/invalid token/i.test(e.message || '') && S.jwt && !opts._retry) {
+        S.jwt = ''; save('mb_jwt', '');
+        await mb('/subject/search-suggest', { method: 'POST', body: { keyword: 'a', perPage: 1 } });
+        return mb(path, Object.assign({}, opts, { _retry: true }));
+      }
+      S.dead.add(idx);
+    }
+  }
+  throw lastErr || new Error('source unavailable');
+}
+
+function norm(s) {
+  const cover = s.cover || s.poster || s.image || '';
   return {
-    items: (d.list || []).map(norm).filter(usable),
-    page: d.page || 1,
-    pages: d.pagecount || 1,
-    total: d.total || 0
+    id: String(s.subjectId || s.id || ''),
+    name: stripHtml(s.title || s.name || ''),
+    pic: typeof cover === 'string' ? cover : (cover.url || ''),
+    remarks: s.subjectType === 2 ? 'Series' : (s.subjectType === 1 ? 'Movie' : ''),
+    cat: stripHtml(s.genre || ''),
+    year: String(s.releaseDate || '').slice(0, 4),
+    area: stripHtml(s.countryName || ''),
+    score: parseFloat(s.imdbRatingValue) || 0,
+    desc: stripHtml(s.description || ''),
+    actor: '', director: '',
+    type: s.subjectType || 0,
+    detailPath: s.detailPath || '',
+    subtitles: s.subtitles || '',
+    duration: s.duration || 0,
+    seasons: s._seasons || null,
+    play: ''
   };
 }
+const usable = it => !!it.id && !!it.pic && !!it.name;
+const normList = arr => (arr || []).map(norm).filter(usable);
 
-async function loadCats() {
-  try {
-    const d = await api({ ac: 'list' });
-    S.cats = (d.class || []).map(c => ({
-      id: String(c.type_id), pid: String(c.type_pid), name: String(c.type_name || '')
-    }));
-  } catch (e) { S.cats = []; }
-  buildNav();
-}
-
-/* keyword → category id, resolved against whatever source is live */
-function catBy(keyword) {
-  if (!keyword) return '';
-  const leaves = S.cats.filter(c => S.cats.some(x => x.pid === c.id) === false);
-  const hit = leaves.find(c => c.name.includes(keyword)) || S.cats.find(c => c.name.includes(keyword));
-  return hit ? hit.id : '';
+/* trending pages are the browse catalogue; tabs filter by type/genre */
+async function fetchTrending(pg, perPage) {
+  const d = await mb('/subject/trending?page=' + pg + '&perPage=' + (perPage || CFG.pageSize));
+  return normList(d && d.subjectList);
 }
 
 const TAB_DEFS = [
-  ['Home', ''], ['Action', '动作'], ['Comedy', '喜剧'], ['Romance', '爱情'],
-  ['Sci-Fi', '科幻'], ['Horror', '恐怖'], ['Drama', '剧情'], ['K-Drama', '韩国剧'],
-  ['Anime', '动漫'], ['Variety', '综艺'], ['Documentary', '记录']
-];
-
-const RAIL_DEFS = [
-  ['Trending Now', ''], ['Action Movies', '动作'], ['Comedy Picks', '喜剧'],
-  ['K-Drama', '韩国剧'], ['Anime Spotlight', '动漫'], ['Variety Shows', '综艺']
+  ['Home', ''], ['Movies', 'type:1'], ['Series', 'type:2'], ['Anime', 'genre:أنمي|انمي|رسوم'],
+  ['Action', 'genre:أكشن|حركة'], ['Comedy', 'genre:كوميديا'], ['Romance', 'genre:رومانسي'],
+  ['Sci-Fi', 'genre:خيال'], ['Horror', 'genre:رعب'], ['Drama', 'genre:دراما']
 ];
 
 function buildNav() {
-  S.tabs = TAB_DEFS.map(([label, kw]) => ({ label, id: kw ? catBy(kw) : '' , kw}));
-  S.rails = RAIL_DEFS.map(([label, kw]) => ({ label, id: kw ? catBy(kw) : '', kw }));
+  S.tabs = TAB_DEFS.map(([label, kw]) => ({ label, id: kw, kw }));
+  S.rails = [];
   renderTabs();
+}
+
+async function loadCats() { buildNav(); }
+
+function filterItems(items, kw) {
+  if (!kw) return items;
+  if (kw.startsWith('type:')) return items.filter(x => x.type === Number(kw.slice(5)));
+  if (kw.startsWith('genre:')) {
+    const re = new RegExp(kw.slice(6));
+    return items.filter(x => re.test(x.cat + ' ' + x.name));
+  }
+  return items;
 }
 
 /* ---------- lazy images ---------- */
@@ -176,7 +224,7 @@ const railSkeleton = (label, i) => `
 
 const stateBox = (title, sub, btn) => `<div class="state">
   <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v4.5M12 16h.01"/></svg>
-  <p>${esc(title)}</p><small>${esc(sub)}</small>
+  <p>${esc(title)}</p><small>${esc(sub)}</small>${S.diag.length ? `<small style="display:block;margin-top:8px;direction:ltr;text-align:left;word-break:break-all">${esc(diagText())}</small>` : ''}
   ${btn ? `<button type="button" id="retryBtn">Try again</button>` : ''}
 </div>`;
 
@@ -239,18 +287,41 @@ async function renderHome() {
     <section class="hero" id="hero">
       <div class="hero-track"><div class="sk hero-sk"></div></div>
     </section>
-    <div class="rails">${S.rails.map((r, i) => railSkeleton(r.label, i)).join('')}</div>`;
-
-  let heroData = null;
+    <div class="rails" id="rails">${[0,1,2].map(i => railSkeleton('Loading', i)).join('')}</div>`;
   try {
-    heroData = await fetchList({ pg: 1, pagesize: 10, t: catBy('动作') || null });
-    if (!heroData.items.length) heroData = await fetchList({ pg: 1, pagesize: 8 });
+    const data = await mb('/home?host=moviebox01.com');
+    S.homeData = data;
+    const ops = (data && data.operatingList) || [];
+    const banner = ops.find(o => o.type === 'BANNER' && o.banner && o.banner.items && o.banner.items.length);
+    let heroItems = [];
+    if (banner) {
+      heroItems = banner.banner.items.map(it => {
+        const subj = it.subject || it;
+        const n = norm(Object.assign({}, subj, { subjectId: it.subjectId || subj.subjectId }));
+        if (it.image && it.image.url) n.pic = it.image.url;
+        if (it.title) n.name = it.title;
+        return n;
+      }).filter(usable);
+    }
+    const sections = ops
+      .map(o => ({ title: o.title || '', items: normList(o.subjects) }))
+      .filter(sec => sec.items.length >= 3);
+    if (!heroItems.length && sections.length) heroItems = sections[0].items;
+    if (!heroItems.length) throw new Error('empty home');
+    heroItems.slice(0, CFG.heroCount).forEach(it => S.cache.set(it.id, it));
+    renderHero(heroItems.slice(0, CFG.heroCount));
+    const rails = $('#rails');
+    rails.innerHTML = sections.map((sec, i) => `
+      <section class="rail" id="rail-${i}">
+        <div class="rail-hd"><h2>${esc(sec.title)}</h2></div>
+        <div class="rail-scroll">${sec.items.slice(0, CFG.railCount).map(cardHTML).join('')}</div>
+      </section>`).join('');
+    sections.forEach(sec => sec.items.forEach(it => S.cache.set(it.id, it)));
+    bindLazy(rails);
   } catch (e) {
-    $('#hero').innerHTML = stateBox('Couldn’t load the catalogue', 'The source is not responding right now.', true);
+    $('#hero').innerHTML = stateBox('Couldn’t load MovieBox', 'The original MovieBox servers did not answer. Screenshot this box if it keeps failing.', true);
+    $('#rails').innerHTML = '';
   }
-  if (heroData && heroData.items.length) renderHero(heroData.items.slice(0, CFG.heroCount));
-
-  S.rails.forEach((r, i) => loadRail(r, i));
 }
 
 function renderHero(items) {
@@ -298,30 +369,11 @@ function renderHero(items) {
   S.heroItems = picks;
 }
 
-async function loadRail(def, i) {
-  const box = $('#rail-' + i);
-  if (!box) return;
-  try {
-    const d = await fetchList({ pg: 1, pagesize: CFG.railCount, t: def.id || null });
-    if (!d.items.length) { box.remove(); return; }
-    box.innerHTML = `
-      <div class="rail-hd">
-        <h2>${esc(def.label)}</h2>
-        <a href="#/browse${def.id ? '?t=' + encodeURIComponent(def.id) + '&name=' + encodeURIComponent(def.label) : ''}">See all</a>
-      </div>
-      <div class="rail-scroll">${d.items.map(cardHTML).join('')}</div>`;
-    bindLazy(box);
-  } catch (e) {
-    box.innerHTML = `<div class="rail-hd"><h2>${esc(def.label)}</h2></div>
-      <div class="state" style="padding:26px 16px"><small>Couldn’t load this row.</small></div>`;
-  }
-}
-
 /* ---------- browse ---------- */
 async function renderBrowse(q) {
   const t = q.get('t') || '';
   const name = q.get('name') || (S.tabs.find(x => x.id === t)?.label) || 'All titles';
-  S.page = 1; S.list = []; S.cat = t; S.kw = '';
+  S.page = 1; S.list = []; S.cat = t; S.kw = ''; S.total = 0;
   const v = $('#view');
   v.innerHTML = `<div class="page-hd"><h1>${esc(name)}</h1><span class="count" id="cnt"></span></div>
     <div class="grid" id="grid">${Array.from({ length: 12 }, () => '<div class="sk card-sk"></div>').join('')}</div>`;
@@ -334,38 +386,39 @@ async function loadPage(reset, t) {
   const grid = $('#grid');
   if (!grid) { S.busy = false; return; }
   try {
-    const d = await fetchList({ pg: S.page, t: t || null });
+    let items = [], guard = 0;
+    while (items.length < CFG.pageSize && guard < 4) {
+      const batch = await fetchTrending(S.page, 30);
+      S.page++;
+      guard++;
+      if (!batch.length) { S.pages = S.page - 1; break; }
+      items = items.concat(filterItems(batch, t));
+      S.pages = S.page + 1;
+    }
     if (reset) grid.innerHTML = '';
-    if (!d.items.length && S.page === 1) {
-      grid.outerHTML = stateBox('Nothing here yet', 'This category has no titles on the current source.');
+    if (!items.length && reset) {
+      grid.outerHTML = stateBox('Nothing here yet', 'No titles matched this tab on MovieBox right now.');
       S.busy = false; return;
     }
-    grid.insertAdjacentHTML('beforeend', d.items.map(cardHTML).join(''));
+    items.forEach(it => S.cache.set(it.id, it));
+    grid.insertAdjacentHTML('beforeend', items.map(cardHTML).join(''));
     bindLazy(grid);
-    S.pages = d.pages; S.total = d.total;
-    const cnt = $('#cnt'); if (cnt) cnt.textContent = d.total.toLocaleString() + ' titles';
+    S.total = (S.total || 0) + items.length;
+    const cnt = $('#cnt'); if (cnt) cnt.textContent = S.total.toLocaleString() + ' titles';
     const old = $('#moreBtn'); if (old) old.remove();
-    if (S.page < S.pages) {
-      grid.insertAdjacentHTML('afterend', '<button class="load-more" id="moreBtn">Load more</button>');
-    }
+    grid.insertAdjacentHTML('afterend', '<button class="load-more" id="moreBtn">Load more</button>');
   } catch (e) {
-    grid.innerHTML = stateBox('Couldn’t load titles', 'Check your connection and try again.');
+    grid.innerHTML = stateBox('Couldn’t load titles', 'MovieBox servers did not answer. Screenshot this box if it keeps failing.');
   } finally { S.busy = false; }
 }
 
 /* ---------- episodes ---------- */
-function parseEps(playUrl) {
-  const lines = String(playUrl || '').split('$$$').filter(Boolean);
-  if (!lines.length) return [];
-  const weight = l => (l.includes('.m3u8') ? 4 : 0) + (l.includes('/share/') ? -3 : 0) + (l.startsWith('http') ? 1 : 0);
-  const best = lines.slice().sort((a, b) => weight(b) - weight(a))[0];
-  return best.split('#').map(seg => {
-    const i = seg.lastIndexOf('$');
-    if (i < 0) return null;
-    const url = seg.slice(i + 1).trim();
-    if (!/^https?:|^\/\//.test(url)) return null;
-    return { name: (seg.slice(0, i) || 'Play').trim(), url };
-  }).filter(Boolean);
+function episodeList(it) {
+  if (it.type !== 2 || !it.seasons || !it.seasons.length)
+    return [{ name: 'Play', se: 0, ep: 1 }];
+  const season = it.seasons.find(x => x.se === (it._se || it.seasons[0].se)) || it.seasons[0];
+  const n = Math.min(season.maxEp || 1, 300);
+  return Array.from({ length: n }, (_, i) => ({ name: 'E' + (i + 1), se: season.se, ep: i + 1 }));
 }
 
 /* ---------- detail ---------- */
@@ -377,20 +430,24 @@ async function renderTitle(id) {
     <div class="sk sk-line" style="width:45%"></div></div></div></div>`;
 
   let it = S.cache.get(id);
-  if (!it) {
-    try {
-      const d = await api({ ac: 'detail', ids: id });
-      const raw = (d.list || [])[0];
-      if (!raw) throw new Error('not found');
-      it = norm(raw);
-      S.cache.set(id, it);
-    } catch (e) {
-      v.innerHTML = stateBox('Title not available', 'It may have been removed from this source.') +
+  try {
+    const data = await mb('/detail?subjectId=' + encodeURIComponent(id));
+    const subj = (data && data.subject) || {};
+    const fresh = norm(subj);
+    fresh.seasons = (data && data.resource && data.resource.seasons) || [];
+    fresh._se = fresh.seasons.length ? fresh.seasons[0].se : 0;
+    fresh.stars = (data && data.stars) || [];
+    if (it && !fresh.pic) fresh.pic = it.pic;
+    it = fresh;
+    S.cache.set(it.id, it);
+  } catch (e) {
+    if (!it) {
+      v.innerHTML = stateBox('Title not available', 'MovieBox servers did not answer for this title. Screenshot this box if it keeps failing.') +
         `<div class="d-actions"><a class="btn-play" href="#/" style="justify-content:center">Back home</a></div>`;
       return;
     }
   }
-  const eps = parseEps(it.play);
+  const eps = episodeList(it);
   const saved = isSaved(it.id);
   v.innerHTML = `<div class="detail">
     <div class="d-backdrop"><img src="${esc(it.pic)}" alt=""></div>
@@ -415,12 +472,14 @@ async function renderTitle(id) {
     </div>
     ${it.desc ? `<div class="d-section"><h3>Storyline</h3><p class="d-desc" id="desc">${esc(it.desc)}</p>
       <button class="d-more" id="moreDesc">Read more</button></div>` : ''}
+    ${it.seasons && it.seasons.length > 1 ? `<div class="d-section"><h3>Seasons</h3>
+      <div class="eps" id="seasonList">${it.seasons.map(x => `<button class="ep${x.se === it._se ? ' on' : ''}" data-se="${x.se}">S${x.se}</button>`).join('')}</div></div>` : ''}
     ${eps.length ? `<div class="d-section"><h3>${eps.length > 1 ? 'Episodes' : 'Source'} <span style="color:#6f6f6f;font-weight:600">${eps.length > 1 ? eps.length + ' episodes' : ''}</span></h3>
       <div class="eps" id="epsList">${eps.map((e, i) => `<button class="ep" data-ep="${i}">${esc(short(e.name, 12))}</button>`).join('')}</div></div>` : ''}
     <div class="d-section"><h3>Details</h3>
       <div class="d-meta">
-        ${it.director ? `<span>Director: ${esc(it.director)}</span>` : ''}
-        ${it.actor ? `<span>Cast: ${esc(short(it.actor, 90))}</span>` : ''}
+        ${it.subtitles ? `<span>Subtitles: ${esc(short(it.subtitles, 120))}</span>` : ''}
+        ${it.stars && it.stars.length ? `<span>Cast: ${esc(short(it.stars.map(x => x.name || x.staffName || '').filter(Boolean).join(', '), 120))}</span>` : ''}
       </div>
     </div>
     <div class="d-rail">
@@ -432,10 +491,19 @@ async function renderTitle(id) {
   const desc = $('#desc');
   if (desc && desc.scrollHeight <= desc.clientHeight + 4) $('#moreDesc').remove();
 
-  $$('#epsList .ep').forEach(b => b.addEventListener('click', () => {
+  const bindEps = list => $$('#epsList .ep').forEach(b => b.addEventListener('click', () => {
     $$('#epsList .ep').forEach(x => x.classList.remove('on'));
     b.classList.add('on');
-    openPlayer(it, +b.dataset.ep, eps);
+    openPlayer(it, +b.dataset.ep, list);
+  }));
+  bindEps(eps);
+  $$('#seasonList .ep').forEach(b => b.addEventListener('click', () => {
+    $$('#seasonList .ep').forEach(x => x.classList.remove('on'));
+    b.classList.add('on');
+    it._se = +b.dataset.se;
+    const list = episodeList(it);
+    $('#epsList').innerHTML = list.map((e, i) => `<button class="ep" data-ep="${i}">${esc(e.name)}</button>`).join('');
+    bindEps(list);
   }));
   $('#playBtn').addEventListener('click', () => openPlayer(it, 0, eps));
   $('#shareBtn').addEventListener('click', async () => {
@@ -451,8 +519,9 @@ async function loadSimilar(it) {
   const box = $('#similar');
   if (!box) return;
   try {
-    const d = await fetchList({ pg: 1, pagesize: 12, t: null });
-    const list = d.items.filter(x => x.id !== it.id).slice(0, 10);
+    const items = await fetchTrending(1, 20);
+    const list = items.filter(x => x.id !== it.id).slice(0, 10);
+    list.forEach(x => S.cache.set(x.id, x));
     box.innerHTML = list.map(cardHTML).join('');
     bindLazy(box);
   } catch (e) { box.innerHTML = ''; }
@@ -532,21 +601,14 @@ function bindSearchIdle() {
   }));
 }
 
-/* some sources ignore the keyword — walk the lines until one really answers the query */
 async function searchList(kw) {
-  const old = S.line;
-  let fallback = null;
-  for (let i = 0; i < CFG.apis.length; i++) {
-    if (S.dead.has(i)) continue;
-    S.line = i;
-    try {
-      const d = await fetchList({ pg: 1, pagesize: 24, wd: kw });
-      if (d.items.length && d.total > 0 && d.total < 20000) return d;
-      if (d.items.length && !fallback) fallback = d;
-    } catch (e) { S.dead.add(i); }
+  if (!S.jwt) {
+    try { await mb('/subject/search-suggest', { method: 'POST', body: { keyword: kw, perPage: 5 } }); } catch (e) {}
   }
-  S.line = old;
-  return fallback || { items: [], total: 0, pages: 1, page: 1 };
+  const d = await mb('/subject/search', { method: 'POST', body: { keyword: kw, page: 1, perPage: 30 } });
+  const items = normList(d && d.items);
+  items.forEach(it => S.cache.set(it.id, it));
+  return { items, total: items.length, pages: 1, page: 1 };
 }
 
 let searchTimer = null;
@@ -569,33 +631,83 @@ async function runSearch(kw) {
       location.hash = '#/title/' + c.dataset.id;
     }));
   } catch (e) {
-    body.innerHTML = stateBox('Search failed', 'The source is not responding. Try again in a moment.');
+    body.innerHTML = stateBox('Search failed', 'MovieBox servers did not answer. Screenshot this box if it keeps failing.');
   }
 }
 
 /* ---------- player ---------- */
 let hls = null, playTimer = null;
 
-function openPlayer(it, idx = 0, eps = null) {
-  eps = eps || parseEps(it.play);
-  if (!eps.length) { toast('No stream available for this title'); return; }
+async function openPlayer(it, idx = 0, eps = null) {
+  eps = eps || episodeList(it);
+  const ep = eps[idx] || { name: 'Play', se: 0, ep: 1 };
   const p = $('#player');
   p.hidden = false;
   document.body.classList.add('no-scroll');
   $('#playerTitle').textContent = it.name;
-  $('#playerEp').textContent = eps.length > 1 ? (eps[idx]?.name || '') : '';
-  $('#playerEps').innerHTML = eps.length > 1
-    ? eps.map((e, i) => `<button class="ep${i === idx ? ' on' : ''}" data-i="${i}">${esc(short(e.name, 8))}</button>`).join('')
-    : '';
-  $$('#playerEps .ep').forEach(b => b.addEventListener('click', () => {
-    $$('#playerEps .ep').forEach(x => x.classList.remove('on'));
-    b.classList.add('on');
-    const i = +b.dataset.i;
-    $('#playerEp').textContent = eps[i].name;
-    src(eps[i].url);
-  }));
-  S.current = { it, eps };
-  src(eps[idx].url);
+  $('#playerEp').textContent = (ep.se ? 'S' + ep.se + ' ' : '') + (eps.length > 1 ? ep.name : '');
+  $('#playerEps').innerHTML = '';
+  hideFallback();
+  S.current = { it, eps, idx };
+  const video = $('#video');
+  video.removeAttribute('src');
+  toast('Loading streams…');
+  try {
+    if (!S.jwt) {
+      try { await mb('/subject/search-suggest', { method: 'POST', body: { keyword: 'a', perPage: 1 } }); } catch (e) {}
+    }
+    const data = await mb('/subject/play?subjectId=' + encodeURIComponent(it.id) +
+      '&se=' + ep.se + '&ep=' + ep.ep +
+      '&detailPath=' + encodeURIComponent(it.detailPath || '') + '&streamSignType=1');
+    const streams = [];
+    (data.streams || []).forEach(x => streams.push({ url: x.url, label: (x.resolutions || '') + 'P', kind: 'MP4', id: x.id, vip: x.vipLocked || x.vip_locked }));
+    (data.hls || []).forEach(x => streams.push({ url: x.url, label: (x.resolutions || '') + 'P', kind: 'HLS', id: x.id, vip: x.vipLocked || x.vip_locked }));
+    (data.dash || []).forEach(x => streams.push({ url: x.url, label: (x.resolutions || '') + 'P', kind: 'DASH', id: x.id, vip: x.vipLocked || x.vip_locked }));
+    diag(streams.length > 0, 'play streams=' + streams.length + ' hasResource=' + data.hasResource);
+    if (!streams.length) {
+      showFallback(null, 'No stream returned for this title',
+        'MovieBox answered but gave no playable link (hasResource=' + data.hasResource + '). It may be region/VIP locked. ' + diagText());
+      return;
+    }
+    const direct = streams.filter(x => x.kind !== 'DASH');
+    $('#playerEps').innerHTML = streams.map((x, i) =>
+      `<button class="ep" data-i="${i}">${esc(x.label)} ${x.kind}${x.vip ? ' VIP' : ''}</button>`).join('');
+    $$('#playerEps .ep').forEach(b => b.addEventListener('click', () => {
+      $$('#playerEps .ep').forEach(x => x.classList.remove('on'));
+      b.classList.add('on');
+      playStream(it, streams[+b.dataset.i]);
+    }));
+    const first = direct.length ? streams.indexOf(direct[0]) : 0;
+    const btns = $$('#playerEps .ep');
+    if (btns[first]) btns[first].classList.add('on');
+    if (!direct.length)
+      toast('DASH only — iPhone Safari cannot play DASH');
+    playStream(it, streams[first]);
+  } catch (e) {
+    showFallback(null, 'Couldn’t load streams', 'MovieBox servers did not answer. ' + diagText());
+  }
+}
+
+async function playStream(it, stream) {
+  src(stream.url, stream.kind);
+  try {
+    if (!stream.id) return;
+    const data = await mb('/subject/caption?format=' + stream.kind + '&id=' + stream.id +
+      '&subjectId=' + encodeURIComponent(it.id) + '&detailPath=' + encodeURIComponent(it.detailPath || ''));
+    const caps = (data && (data.captions || data.items || data.list)) || (Array.isArray(data) ? data : []);
+    const video = $('#video');
+    $$('track', video).forEach(t => t.remove());
+    caps.filter(c => c.url && /\.vtt/.test(c.url)).slice(0, 8).forEach(c => {
+      const t = document.createElement('track');
+      t.kind = 'subtitles';
+      t.label = c.lanName || c.lan || c.language || 'sub';
+      t.srclang = String(c.lan || 'ar').slice(0, 2);
+      t.src = c.url;
+      if (/ar|arab/i.test(t.label + ' ' + t.srclang)) t.default = true;
+      video.appendChild(t);
+    });
+    if (caps.length) diag(true, 'captions=' + caps.length);
+  } catch (e) { diag(false, 'caption: ' + e.message); }
 }
 
 function hideFallback() {
@@ -609,22 +721,27 @@ function showFallback(url, why, tip) {
   $('#pfTip').textContent = tip || 'The source server may be busy — try another episode or title.';
   const a = $('#pfLink');
   if (url) { a.href = url; a.hidden = false; } else a.hidden = true;
-  $('#pfSwitch').hidden = !CFG.apis.some((_, i) => i !== S.line && !S.dead.has(i));
+  $('#pfSwitch').hidden = false;
   $('#pfall').hidden = false;
   $('#video').removeAttribute('controls');
 }
 
-function src(url) {
+function src(url, kind) {
   const video = $('#video');
   hideFallback();
   if (hls) { hls.destroy(); hls = null; }
   clearTimeout(playTimer);
   playTimer = setTimeout(() => {
-    if (video.readyState < 2) showFallback(url, 'This line is not responding', 'Try another episode, or use an external player.');
+    if (video.readyState < 2) showFallback(url, 'This stream is not responding', 'Try another quality, or use an external player. ' + diagText());
   }, 12000);
   video.oncanplay = () => clearTimeout(playTimer);
 
-  if (window.Hls && Hls.isSupported()) {
+  if (kind === 'DASH' || /\.mpd(\?|$)/.test(url)) {
+    showFallback(url, 'DASH stream — not playable in this browser',
+      'This title only returned DASH, which iPhone Safari cannot play. Try another quality/title. ' + diagText());
+    return;
+  }
+  if ((kind === 'HLS' || /\.m3u8(\?|$)/.test(url)) && window.Hls && Hls.isSupported()) {
     hls = new Hls({ maxBufferLength: 30 });
     hls.loadSource(url);
     hls.attachMedia(video);
@@ -633,7 +750,7 @@ function src(url) {
       if (!d.fatal) return;
       if (d.type === Hls.ErrorTypes.NETWORK_ERROR && !hls._retried) { hls._retried = true; hls.startLoad(); return; }
       if (d.type === Hls.ErrorTypes.MEDIA_ERROR && !hls._recovered) { hls._recovered = true; hls.recoverMediaError(); return; }
-      showFallback(url, 'This line is not responding', 'Try another episode, or use an external player.');
+      showFallback(url, 'This stream is not responding', 'Try another quality, or use an external player. ' + diagText());
     });
   } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
     video.src = url;
@@ -655,28 +772,12 @@ function closePlayer() {
 }
 
 async function switchSource() {
-  for (let i = 0; i < CFG.apis.length; i++) {
-    if (i === S.line || S.dead.has(i)) continue;
-    S.line = i;
-    try {
-      const d = await api({ ac: 'list' }, false);
-      if (!d) throw new Error('empty');
-      const cur = S.current;
-      closePlayer();
-      await loadCats();
-      route();
-      if (cur) {
-        try {
-          const r = await api({ ac: 'detail', ids: cur.it.id });
-          const raw = (r.list || [])[0];
-          if (raw) { const it = norm(raw); S.cache.set(it.id, it); openPlayer(it, 0); return; }
-        } catch (e) {}
-      }
-      toast('Switched to another source');
-      return;
-    } catch (e) { S.dead.add(i); }
-  }
-  toast('No other source is available right now');
+  S.line = (S.line + 1) % CFG.bases.length;
+  S.dead.clear();
+  toast('Switched to ' + (S.line === 0 ? 'direct MovieBox' : 'proxy') + ' servers');
+  const cur = S.current;
+  if (cur && !$('#player').hidden) openPlayer(cur.it, cur.idx || 0, cur.eps);
+  else route();
 }
 
 /* ---------- toast ---------- */
@@ -727,7 +828,7 @@ document.addEventListener('click', e => {
   if (e.target.closest('#backBtn')) { history.length > 1 ? history.back() : (location.hash = '#/'); return; }
   if (e.target.closest('#moreDesc')) { $('#desc').classList.add('open'); e.target.remove(); return; }
   if (e.target.closest('#retryBtn')) { route(); return; }
-  if (e.target.closest('#moreBtn')) { S.page++; loadPage(false, S.cat); return; }
+  if (e.target.closest('#moreBtn')) { loadPage(false, S.cat); return; }
   if (e.target.closest('#searchBtn')) { openSearch(); return; }
   if (e.target.closest('#searchBack')) { closeSearch(); return; }
   if (e.target.closest('#searchClear')) {
